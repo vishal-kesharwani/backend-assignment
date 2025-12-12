@@ -1,0 +1,374 @@
+This is a tight deadline, but we can do it. Since you have a **new laptop**, I am assuming you might not have Python, Docker, or Git installed yet.
+
+Here is your **Zero-to-Submission 60-Minute Plan**. Follow these steps exactly.
+
+### Phase 1: Rapid Setup (10 Minutes)
+
+1.  **Install Python:** Download and install [Python 3.11+](https://www.python.org/downloads/). **Important:** Check the box "Add Python to PATH" during installation.
+2.  **Install Docker Desktop:** Download [Docker Desktop](https://www.docker.com/products/docker-desktop/) (This handles the Database for you so you don't have to install MongoDB manually). Start it up.
+3.  **Install Git:** Download [Git](https://www.google.com/search?q=https://git-scm.com/downloads) if you haven't.
+
+### Phase 2: Project Scaffolding (5 Minutes)
+
+Open VS Code. Open the terminal (Ctrl+\` or View \> Terminal) and run these commands one by one:
+
+```bash
+# 1. Create project folder
+mkdir backend_assignment
+cd backend_assignment
+
+# 2. Create virtual environment (isolates your project)
+python -m venv venv
+
+# 3. Activate it
+# Windows:
+venv\Scripts\activate
+# Mac/Linux:
+# source venv/bin/activate
+
+# 4. Create the folder structure
+mkdir app
+mkdir app\routers
+mkdir app\services
+```
+
+### Phase 3: The Code (25 Minutes)
+
+Create the following files in VS Code. **Copy-paste exactly.**
+
+#### 1\. Root Directory Files
+
+**`requirements.txt`**
+
+```text
+fastapi
+uvicorn
+motor
+pydantic-settings
+python-jose[cryptography]
+passlib[bcrypt]
+python-multipart
+```
+
+**`Dockerfile`**
+
+```dockerfile
+FROM python:3.11-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+```
+
+**`docker-compose.yml`** (This runs your App + MongoDB together)
+
+```yaml
+version: '3.8'
+services:
+  mongodb:
+    image: mongo:latest
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb_data:/data/db
+
+  backend:
+    build: .
+    ports:
+      - "8000:8000"
+    depends_on:
+      - mongodb
+    environment:
+      MONGO_URL: mongodb://mongodb:27017
+      MASTER_DB_NAME: master_db
+      SECRET_KEY: mysecretkey
+
+volumes:
+  mongodb_data:
+```
+
+**`.env`** (For local testing)
+
+```text
+MONGO_URL=mongodb://localhost:27017
+MASTER_DB_NAME=master_db
+SECRET_KEY=supersecret
+```
+
+#### 2\. App Logic (`app/` folder)
+
+**`app/config.py`**
+
+```python
+from pydantic_settings import BaseSettings
+
+class Settings(BaseSettings):
+    MONGO_URL: str
+    MASTER_DB_NAME: str = "master_db"
+    SECRET_KEY: str = "supersecret"
+    ALGORITHM: str = "HS256"
+
+    class Config:
+        env_file = ".env"
+
+settings = Settings()
+```
+
+**`app/database.py`**
+
+```python
+from motor.motor_asyncio import AsyncIOMotorClient
+from app.config import settings
+
+class Database:
+    client: AsyncIOMotorClient = None
+
+    def connect(self):
+        self.client = AsyncIOMotorClient(settings.MONGO_URL)
+
+    def close(self):
+        if self.client:
+            self.client.close()
+
+    @property
+    def master_db(self):
+        return self.client[settings.MASTER_DB_NAME]
+
+    def get_tenant_collection(self, org_name: str):
+        # Dynamic collection per requirement: org_<name>
+        return self.client[settings.MASTER_DB_NAME][f"org_{org_name}"]
+
+db = Database()
+```
+
+**`app/models.py`**
+
+```python
+from pydantic import BaseModel, EmailStr
+from typing import Optional
+
+class OrgCreate(BaseModel):
+    organization_name: str
+    email: EmailStr
+    password: str
+
+class OrgResponse(BaseModel):
+    organization_name: str
+    collection_name: str
+    message: str
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str
+```
+
+**`app/utils.py`**
+
+```python
+from passlib.context import CryptContext
+from jose import jwt
+from datetime import datetime, timedelta
+from app.config import settings
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+def hash_password(password: str):
+    return pwd_context.hash(password)
+
+def verify_password(plain, hashed):
+    return pwd_context.verify(plain, hashed)
+
+def create_access_token(data: dict):
+    to_encode = data.copy()
+    to_encode.update({"exp": datetime.utcnow() + timedelta(minutes=60)})
+    return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+```
+
+**`app/services/org_service.py`** (Meets "Class Based" requirement)
+
+```python
+from fastapi import HTTPException
+from app.database import db
+from app.models import OrgCreate
+from app.utils import hash_password
+
+class OrgService:
+    async def create_org(self, data: OrgCreate):
+        master = db.master_db["organizations"]
+        
+        # 1. Check if exists
+        if await master.find_one({"organization_name": data.organization_name}):
+            raise HTTPException(400, "Organization already exists")
+
+        # 2. Create Metadata
+        org_doc = {
+            "organization_name": data.organization_name,
+            "admin_email": data.email,
+            "admin_password": hash_password(data.password),
+            "collection_name": f"org_{data.organization_name}"
+        }
+        await master.insert_one(org_doc)
+
+        # 3. Create Dynamic Collection (Force init)
+        tenant_col = db.get_tenant_collection(data.organization_name)
+        await tenant_col.insert_one({"info": "Tenant Initialized"})
+
+        return {
+            "organization_name": data.organization_name,
+            "collection_name": f"org_{data.organization_name}",
+            "message": "Created successfully"
+        }
+
+    async def get_org(self, name: str):
+        org = await db.master_db["organizations"].find_one({"organization_name": name})
+        if not org:
+            raise HTTPException(404, "Not found")
+        return {
+            "organization_name": org["organization_name"],
+            "collection_name": org["collection_name"],
+            "message": "Found"
+        }
+```
+
+**`app/routers/organization.py`**
+
+```python
+from fastapi import APIRouter
+from app.models import OrgCreate, OrgResponse
+from app.services.org_service import OrgService
+
+router = APIRouter(prefix="/org", tags=["Organization"])
+service = OrgService()
+
+@router.post("/create", response_model=OrgResponse)
+async def create(data: OrgCreate):
+    return await service.create_org(data)
+
+@router.get("/get")
+async def get(organization_name: str):
+    return await service.get_org(organization_name)
+```
+
+**`app/routers/admin.py`**
+
+```python
+from fastapi import APIRouter, HTTPException
+from app.models import LoginRequest, Token
+from app.database import db
+from app.utils import verify_password, create_access_token
+
+router = APIRouter(prefix="/admin", tags=["Admin"])
+
+@router.post("/login", response_model=Token)
+async def login(creds: LoginRequest):
+    user = await db.master_db["organizations"].find_one({"admin_email": creds.email})
+    if not user or not verify_password(creds.password, user["admin_password"]):
+        raise HTTPException(401, "Invalid credentials")
+    
+    token = create_access_token({"sub": user["admin_email"], "org": user["organization_name"]})
+    return {"access_token": token, "token_type": "bearer"}
+```
+
+**`app/main.py`**
+
+```python
+from fastapi import FastAPI
+from contextlib import asynccontextmanager
+from app.database import db
+from app.routers import organization, admin
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db.connect()
+    yield
+    db.close()
+
+app = FastAPI(title="Org Manager", lifespan=lifespan)
+app.include_router(organization.router)
+app.include_router(admin.router)
+```
+
+### Phase 4: Run & Verify (10 Minutes)
+
+1.  Make sure Docker Desktop is running.
+2.  In your VS Code terminal, run:
+    ```bash
+    docker-compose up --build
+    ```
+    *(This takes about 2-3 mins to download images and start)*.
+3.  Once it says "Application startup complete", open your browser.
+4.  Go to: [http://localhost:8000/docs](https://www.google.com/search?q=http://localhost:8000/docs)
+5.  **Test it:**
+      * Click `POST /org/create` -\> Try it out -\> Execute. (You should see success).
+      * Click `POST /admin/login` -\> Enter the email/pass you just used -\> Execute. (You should get a Token).
+
+### Phase 5: Submission & GitHub (10 Minutes)
+
+1.  **Stop the server:** Press `Ctrl+C` in the terminal.
+
+2.  **Create `.gitignore` file:** (Crucial so you don't upload junk)
+
+    ```text
+    venv/
+    __pycache__/
+    .env
+    .DS_Store
+    ```
+
+3.  **Create `README.md`:** (Copy this content below, it's the "High Quality" notes they asked for).
+
+    ````markdown
+    # Organization Management Service
+
+    A Multi-Tenant Backend Service built with **FastAPI** and **MongoDB**, featuring dynamic collection creation and JWT Authentication.
+
+    ## 🏗 Architecture
+
+    ```mermaid
+    graph TD
+        Client --> API[FastAPI Service]
+        API --> MasterDB[(Master DB: Metadata)]
+        API --> OrgCol1[(Collection: org_google)]
+        API --> OrgCol2[(Collection: org_tesla)]
+    ```
+
+    **Design Choices:**
+    - **Hybrid Multi-Tenancy:** Uses a Master Database for metadata and specific Collections (`org_<name>`) for tenant data. This ensures high data isolation while maintaining a simple infrastructure.
+    - **Service-Repository Pattern:** Business logic is encapsulated in the `services/` layer, keeping routes clean.
+    - **Dockerized:** Fully containerized for instant deployment.
+
+    ## 🚀 How to Run
+
+    ### Option 1: Docker (Recommended)
+    1. Clone repository.
+    2. Run: `docker-compose up --build`
+    3. Open `http://localhost:8000/docs`
+
+    ### Option 2: Local
+    1. Install dependencies: `pip install -r requirements.txt`
+    2. Set `.env` with `MONGO_URL`.
+    3. Run: `uvicorn app.main:app --reload`
+    ````
+
+4.  **Push to GitHub:**
+
+      * Go to [GitHub.com](https://github.com) -\> New Repository -\> Name it `backend-assignment`.
+      * Run these commands in terminal:
+
+    <!-- end list -->
+
+    ```bash
+    git init
+    git add .
+    git commit -m "Initial commit - Completed Assignment"
+    git branch -M main
+    git remote add origin https://github.com/YOUR_USERNAME/backend-assignment.git
+    git push -u origin main
+    ```
+
+**You are done.** Submit the GitHub link. Good luck\!
